@@ -579,12 +579,17 @@ async def get_gateway_status(current_user: User = Depends(require_admin_or_commi
     """
     gateway_url = getattr(settings, "WHATSAPP_GATEWAY_URL", "http://localhost:8085").rstrip("/")
     secret = getattr(settings, "WHATSAPP_GATEWAY_SECRET", "civicsense-wa-gateway-internal-secret-2026")
+    headers = {
+        "Authorization": f"Bearer {secret}",
+        "User-Agent": "CivicSense-Internal-Gateway-Bridge/1.0",
+        "Accept": "application/json",
+    }
 
     try:
         async with httpx.AsyncClient(timeout=15.0) as client:
             resp = await client.get(
                 f"{gateway_url}/api/v1/status",
-                headers={"Authorization": f"Bearer {secret}"},
+                headers=headers,
             )
             if resp.status_code == 200:
                 data = resp.json()
@@ -598,7 +603,7 @@ async def get_gateway_status(current_user: User = Depends(require_admin_or_commi
                 return data
             logger.warning("WhatsApp Gateway returned %s: %s", resp.status_code, resp.text[:200])
             return GatewayStatusResponse(
-                status="starting_up" if resp.status_code in (502, 503) else "offline",
+                status="starting_up" if resp.status_code in (429, 502, 503) else "offline",
                 connected=False,
                 logged_in=False,
                 uptime_seconds=0,
@@ -625,18 +630,23 @@ async def get_gateway_qr(current_user: User = Depends(require_admin_or_commissio
     """
     gateway_url = getattr(settings, "WHATSAPP_GATEWAY_URL", "http://localhost:8085").rstrip("/")
     secret = getattr(settings, "WHATSAPP_GATEWAY_SECRET", "civicsense-wa-gateway-internal-secret-2026")
+    headers = {
+        "Authorization": f"Bearer {secret}",
+        "User-Agent": "CivicSense-Internal-Gateway-Bridge/1.0",
+        "Accept": "application/json",
+    }
 
     try:
         async with httpx.AsyncClient(timeout=15.0) as client:
             resp = await client.get(
                 f"{gateway_url}/api/v1/qr",
-                headers={"Authorization": f"Bearer {secret}"},
+                headers=headers,
             )
             if resp.status_code == 200:
                 return resp.json()
             logger.warning("WhatsApp Gateway QR returned %s: %s", resp.status_code, resp.text[:200])
             return GatewayQRResponse(
-                status="starting_up" if resp.status_code in (502, 503) else "offline",
+                status="starting_up" if resp.status_code in (429, 502, 503) else "offline",
                 qr_code=None,
                 qr_png_base64=None,
             )
@@ -657,16 +667,26 @@ async def trigger_gateway_reconnect(current_user: User = Depends(require_admin_o
     """
     gateway_url = getattr(settings, "WHATSAPP_GATEWAY_URL", "http://localhost:8085").rstrip("/")
     secret = getattr(settings, "WHATSAPP_GATEWAY_SECRET", "civicsense-wa-gateway-internal-secret-2026")
+    headers = {
+        "Authorization": f"Bearer {secret}",
+        "User-Agent": "CivicSense-Internal-Gateway-Bridge/1.0",
+        "Accept": "application/json",
+    }
 
     try:
         async with httpx.AsyncClient(timeout=15.0) as client:
             resp = await client.post(
                 f"{gateway_url}/api/v1/reconnect",
-                headers={"Authorization": f"Bearer {secret}"},
+                headers=headers,
             )
             if resp.status_code == 200:
                 return resp.json()
+            if resp.status_code == 429:
+                logger.warning("WhatsApp Gateway rate limited (429), treating as reconnecting")
+                return {"status": "reconnecting"}
             raise HTTPException(status_code=resp.status_code, detail=resp.text)
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error("Could not trigger WhatsApp Gateway reconnect: %s", e)
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(e))
@@ -680,16 +700,23 @@ async def trigger_gateway_disconnect(current_user: User = Depends(require_admin_
     """
     gateway_url = getattr(settings, "WHATSAPP_GATEWAY_URL", "http://localhost:8085").rstrip("/")
     secret = getattr(settings, "WHATSAPP_GATEWAY_SECRET", "civicsense-wa-gateway-internal-secret-2026")
+    headers = {
+        "Authorization": f"Bearer {secret}",
+        "User-Agent": "CivicSense-Internal-Gateway-Bridge/1.0",
+        "Accept": "application/json",
+    }
 
     try:
         async with httpx.AsyncClient(timeout=15.0) as client:
             resp = await client.post(
                 f"{gateway_url}/api/v1/disconnect",
-                headers={"Authorization": f"Bearer {secret}"},
+                headers=headers,
             )
             if resp.status_code == 200:
                 return resp.json()
             raise HTTPException(status_code=resp.status_code, detail=resp.text)
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error("Could not trigger WhatsApp Gateway disconnect: %s", e)
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(e))
@@ -703,16 +730,23 @@ async def trigger_gateway_logout(current_user: User = Depends(require_admin_or_c
     """
     gateway_url = getattr(settings, "WHATSAPP_GATEWAY_URL", "http://localhost:8085").rstrip("/")
     secret = getattr(settings, "WHATSAPP_GATEWAY_SECRET", "civicsense-wa-gateway-internal-secret-2026")
+    headers = {
+        "Authorization": f"Bearer {secret}",
+        "User-Agent": "CivicSense-Internal-Gateway-Bridge/1.0",
+        "Accept": "application/json",
+    }
 
     try:
         async with httpx.AsyncClient(timeout=15.0) as client:
             resp = await client.post(
                 f"{gateway_url}/api/v1/logout",
-                headers={"Authorization": f"Bearer {secret}"},
+                headers=headers,
             )
             if resp.status_code == 200:
                 return resp.json()
             raise HTTPException(status_code=resp.status_code, detail=resp.text)
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error("Could not trigger WhatsApp Gateway logout: %s", e)
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(e))

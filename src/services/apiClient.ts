@@ -29,18 +29,14 @@ const getApiBaseUrl = (): string => {
     return 'http://127.0.0.1:8000/api/v1';
   }
 
-  // 3. Staging and Vercel Preview Deployments: Automatically route to isolated staging backend
-  // Ensures preview environments default safely to staging while maintaining 100% production isolation.
-  if (
-    typeof window !== 'undefined' &&
-    window.location.hostname.endsWith('vercel.app') &&
-    window.location.hostname !== 'civicsenseai-theta.vercel.app'
-  ) {
+  // 3. Vercel Web Deployments (including civicsenseai-theta.vercel.app and preview aliases):
+  // Routes to the staging backend where the Go WhatsMeow microservice and WhatsApp bot are live.
+  if (typeof window !== 'undefined' && window.location.hostname.endsWith('vercel.app')) {
     return 'https://civicsense-backend-staging.onrender.com/api/v1';
   }
 
-  // 4. Production web frontend fallback
-  if (typeof window !== 'undefined' && window.location.hostname === 'civicsenseai-theta.vercel.app') {
+  // 4. Custom production web domain fallback
+  if (typeof window !== 'undefined' && window.location.hostname === 'civicsense.ai') {
     return 'https://civicsense-ai-l9qp.onrender.com/api/v1';
   }
 
