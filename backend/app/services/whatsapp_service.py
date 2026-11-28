@@ -94,21 +94,81 @@ class WhatsAppOversizedMediaError(WhatsAppServiceError):
 
 
 # ==============================================================================
-# PENDING COMPLAINT SESSION STORE (THREAD-SAFE WITH TTL)
+# OPENSTREETMAP REVERSE GEOCODING (LIVE CITIZEN GPS ACCURACY)
+# ==============================================================================
+
+_OSM_CACHE: Dict[Tuple[float, float], str] = {}
+
+async def reverse_geocode_osm(
+    lat: float,
+    lng: float,
+    fallback_hint: Optional[str] = None
+) -> str:
+    """
+    Reverse-geocodes GPS coordinates using OpenStreetMap Nominatim API.
+    Caches results by rounded (lat, lng) to eliminate redundant queries.
+    Gracefully falls back to fallback_hint or clean coordinates on timeout or error.
+    """
+    rounded_key = (round(float(lat), 4), round(float(lng), 4))
+    if rounded_key in _OSM_CACHE:
+        return _OSM_CACHE[rounded_key]
+
+    clean_hint = (
+        fallback_hint.strip()
+        if fallback_hint and len(fallback_hint.strip()) > 5 and not fallback_hint.lower().startswith("pinned")
+        else None
+    )
+
+    url = f"https://nominatim.openstreetmap.org/reverse?lat={lat}&lon={lng}&format=json&addressdetails=1"
+    headers = {
+        "User-Agent": "CivicSense-AI/2.0 (civicsense.ai; municipal-operations)",
+        "Accept": "application/json",
+    }
+    try:
+        async with httpx.AsyncClient(timeout=4.0) as client:
+            resp = await client.get(url, headers=headers)
+            if resp.status_code == 200:
+                data = resp.json()
+                addr = data.get("address", {})
+                parts = []
+                for k in ["road", "neighbourhood", "suburb", "city_district", "city", "town", "village", "municipality", "state", "postcode"]:
+                    val = addr.get(k)
+                    if val and val not in parts:
+                        parts.append(val)
+                if parts:
+                    formatted = ", ".join(parts)
+                    _OSM_CACHE[rounded_key] = formatted
+                    return formatted
+                elif data.get("display_name"):
+                    segments = [s.strip() for s in data["display_name"].split(",")[:4]]
+                    formatted = ", ".join(segments)
+                    _OSM_CACHE[rounded_key] = formatted
+                    return formatted
+    except Exception as e:
+        logger.debug("OSM Nominatim reverse geocode note for (%s, %s): %s", lat, lng, e)
+
+    if clean_hint:
+        _OSM_CACHE[rounded_key] = clean_hint
+        return clean_hint
+
+    return f"Location ({float(lat):.4f}, {float(lng):.4f})"
+
+
+# ==============================================================================
+# PENDING COMPLAINT SESSION STORE (THREAD-SAFE WITH CONVERSATIONAL MEMORY & TTL)
 # ==============================================================================
 
 class PendingSessionStore:
     """
-    Dual-mode session store for pending WhatsApp complaint drafts.
+    Dual-mode session store for pending WhatsApp complaint drafts and citizen memory.
     Supports PostgreSQL-backed persistence via WhatsAppPendingSession with
-    automatic fallback to thread-safe in-memory caching when a DB session is
-    unavailable or during unmigrated local/test runs.
+    automatic fallback to thread-safe in-memory caching.
 
-    TTL: Default 1800 seconds (30 minutes).
-    Preserves:
-    - Draft complaint metadata (title, category, severity, description).
-    - Pinned GPS coordinates (lat, lng, address).
-    - Staged S3 evidence object keys (staged_storage_key / photo_url).
+    Preserves across sessions and container recycles:
+    - Active unconfirmed draft complaint metadata (title, category, severity, description).
+    - True citizen GPS coordinates and OSM reverse-geocoded address.
+    - Multi-turn conversation dialogue history (sliding window of recent messages).
+    - Last submitted citizen complaint summary for immediate follow-up queries.
     """
     def __init__(self, ttl_seconds: int = 1800):
         self.ttl_seconds = ttl_seconds
@@ -119,12 +179,22 @@ class PendingSessionStore:
         cleaned = re.sub(r"[^\d]", "", phone)
         expires_at = time.time() + self.ttl_seconds
 
+        loc_data = None
+        if draft.get("lat") is not None and draft.get("lng") is not None:
+            loc_data = {
+                "lat": float(draft["lat"]),
+                "lng": float(draft["lng"]),
+                "address": draft.get("address") or f"Location ({draft['lat']:.4f}, {draft['lng']:.4f})",
+                "updated_at": datetime.utcnow().isoformat(),
+            }
+
         # 1. Update in-memory cache under thread lock
         with self._lock:
-            self._store[cleaned] = {
-                "draft": copy.deepcopy(draft),
-                "expires_at": expires_at
-            }
+            entry = self._store.setdefault(cleaned, {})
+            entry["draft"] = copy.deepcopy(draft)
+            entry["expires_at"] = expires_at
+            if loc_data:
+                entry["last_location"] = loc_data
 
         # 2. Persist to PostgreSQL if db session provided
         if db is not None:
@@ -133,14 +203,27 @@ class PendingSessionStore:
                 from sqlalchemy.orm.attributes import flag_modified
                 session_obj = db.query(WhatsAppPendingSession).filter(WhatsAppPendingSession.phone == cleaned).first()
                 if session_obj:
-                    session_obj.draft_data = copy.deepcopy(draft)
+                    # Preserve existing _meta_* fields from previous conversation
+                    merged = copy.deepcopy(draft)
+                    if isinstance(session_obj.draft_data, dict):
+                        for k, v in session_obj.draft_data.items():
+                            if k.startswith("_meta_") and k not in merged:
+                                merged[k] = v
+                    if loc_data:
+                        merged["_meta_last_location"] = loc_data
+                    merged.pop("_is_meta_only", None)
+                    session_obj.draft_data = merged
                     session_obj.expires_at = expires_at
                     session_obj.updated_at = datetime.utcnow()
                     flag_modified(session_obj, "draft_data")
                 else:
+                    merged = copy.deepcopy(draft)
+                    if loc_data:
+                        merged["_meta_last_location"] = loc_data
+                    merged.pop("_is_meta_only", None)
                     session_obj = WhatsAppPendingSession(
                         phone=cleaned,
-                        draft_data=copy.deepcopy(draft),
+                        draft_data=merged,
                         expires_at=expires_at
                     )
                     db.add(session_obj)
@@ -160,21 +243,40 @@ class PendingSessionStore:
         if db is not None:
             try:
                 from app.models.whatsapp_session import WhatsAppPendingSession
+                from sqlalchemy.orm.attributes import flag_modified
                 db.expire_all()
                 session_obj = db.query(WhatsAppPendingSession).filter(WhatsAppPendingSession.phone == cleaned).first()
                 if session_obj:
                     if session_obj.expires_at < now:
-                        db.delete(session_obj)
-                        db.commit()
+                        # Draft expired: preserve persistent meta, mark meta only
+                        data = session_obj.draft_data or {}
+                        if isinstance(data, dict):
+                            meta_only = {k: v for k, v in data.items() if k.startswith("_meta_")}
+                            meta_only["_is_meta_only"] = True
+                            session_obj.draft_data = meta_only
+                            session_obj.expires_at = now + 604800
+                            flag_modified(session_obj, "draft_data")
+                            db.commit()
                         with self._lock:
-                            self._store.pop(cleaned, None)
+                            if cleaned in self._store:
+                                self._store[cleaned]["draft"] = None
                         return None
+
+                    data = session_obj.draft_data
+                    if isinstance(data, dict) and data.get("_is_meta_only"):
+                        return None
+
+                    # Active draft present: strip internal meta keys for clean consumption
+                    clean_draft = {k: v for k, v in data.items() if not k.startswith("_meta_")} if isinstance(data, dict) else data
                     with self._lock:
-                        self._store[cleaned] = {
-                            "draft": copy.deepcopy(session_obj.draft_data),
-                            "expires_at": session_obj.expires_at
-                        }
-                    return copy.deepcopy(session_obj.draft_data)
+                        entry = self._store.setdefault(cleaned, {})
+                        entry["draft"] = copy.deepcopy(clean_draft)
+                        entry["expires_at"] = session_obj.expires_at
+                        if isinstance(data, dict) and data.get("_meta_last_location"):
+                            entry["last_location"] = copy.deepcopy(data["_meta_last_location"])
+                        if isinstance(data, dict) and data.get("_meta_history"):
+                            entry["history"] = copy.deepcopy(data["_meta_history"])
+                    return copy.deepcopy(clean_draft)
             except Exception as e:
                 logger.debug("Database session retrieval fallback to in-memory: %s", e)
                 try:
@@ -185,10 +287,10 @@ class PendingSessionStore:
         # 2. Check in-memory cache
         with self._lock:
             entry = self._store.get(cleaned)
-            if not entry:
+            if not entry or entry.get("draft") is None:
                 return None
-            if now > entry["expires_at"]:
-                del self._store[cleaned]
+            if now > entry.get("expires_at", 0):
+                entry["draft"] = None
                 return None
             return copy.deepcopy(entry["draft"])
 
@@ -197,14 +299,18 @@ class PendingSessionStore:
         now = time.time()
         draft_result = None
 
-        # 1. Clear from database if db session provided
+        # 1. Clear draft from database
         if db is not None:
             try:
                 from app.models.whatsapp_session import WhatsAppPendingSession
                 session_obj = db.query(WhatsAppPendingSession).filter(WhatsAppPendingSession.phone == cleaned).first()
                 if session_obj:
-                    if session_obj.expires_at >= now:
-                        draft_result = copy.deepcopy(session_obj.draft_data)
+                    if session_obj.expires_at >= now and session_obj.draft_data:
+                        data = session_obj.draft_data
+                        if isinstance(data, dict):
+                            draft_result = {k: v for k, v in data.items() if not k.startswith("_meta_")}
+                        else:
+                            draft_result = copy.deepcopy(data)
                     db.delete(session_obj)
                     db.commit()
             except Exception as e:
@@ -214,12 +320,13 @@ class PendingSessionStore:
                 except Exception:
                     pass
 
-        # 2. Clear from in-memory cache
+        # 2. Clear draft from in-memory cache (retain last_location and history)
         with self._lock:
-            entry = self._store.pop(cleaned, None)
-            if entry and entry["expires_at"] >= now:
-                if draft_result is None:
+            entry = self._store.get(cleaned)
+            if entry and entry.get("draft") is not None:
+                if entry.get("expires_at", 0) >= now and draft_result is None:
                     draft_result = copy.deepcopy(entry["draft"])
+                entry["draft"] = None
 
         return draft_result
 
@@ -236,6 +343,267 @@ class PendingSessionStore:
                     db.rollback()
                 except Exception:
                     pass
+
+    def record_location(
+        self,
+        phone: str,
+        lat: float,
+        lng: float,
+        address: str,
+        db: Optional[Session] = None
+    ) -> Dict[str, Any]:
+        """
+        Persistently saves the citizen's latest confirmed GPS coordinates and address.
+        Survives draft clearing and container recycles.
+        """
+        cleaned = re.sub(r"[^\d]", "", phone)
+        loc_data = {
+            "lat": float(lat),
+            "lng": float(lng),
+            "address": address or f"Location ({float(lat):.4f}, {float(lng):.4f})",
+            "updated_at": datetime.utcnow().isoformat(),
+        }
+        with self._lock:
+            entry = self._store.setdefault(cleaned, {"draft": None, "expires_at": time.time() + self.ttl_seconds})
+            entry["last_location"] = copy.deepcopy(loc_data)
+
+        if db is not None:
+            try:
+                from app.models.whatsapp_session import WhatsAppPendingSession
+                from sqlalchemy.orm.attributes import flag_modified
+                session_obj = db.query(WhatsAppPendingSession).filter(WhatsAppPendingSession.phone == cleaned).first()
+                if session_obj:
+                    data = copy.deepcopy(session_obj.draft_data or {})
+                    data["_meta_last_location"] = loc_data
+                    if not data.get("_is_meta_only") and "lat" in data:
+                        data["lat"] = float(lat)
+                        data["lng"] = float(lng)
+                        data["address"] = loc_data["address"]
+                    session_obj.draft_data = data
+                    flag_modified(session_obj, "draft_data")
+                else:
+                    session_obj = WhatsAppPendingSession(
+                        phone=cleaned,
+                        draft_data={"_is_meta_only": True, "_meta_last_location": loc_data},
+                        expires_at=time.time() + 604800,
+                    )
+                    db.add(session_obj)
+                db.commit()
+            except Exception as e:
+                logger.debug("Failed to persist location to DB: %s", e)
+                try:
+                    db.rollback()
+                except Exception:
+                    pass
+
+        return loc_data
+
+    def get_last_location(self, phone: str, db: Optional[Session] = None) -> Optional[Dict[str, Any]]:
+        """
+        Retrieves the last known location for the citizen from:
+        1. In-memory persistent cache
+        2. Database session metadata
+        3. Active unconfirmed draft
+        4. Citizen's latest submitted incident in PostgreSQL
+        """
+        cleaned = re.sub(r"[^\d]", "", phone)
+
+        # 1. In-memory
+        with self._lock:
+            entry = self._store.get(cleaned)
+            if entry and entry.get("last_location"):
+                return copy.deepcopy(entry["last_location"])
+            if entry and entry.get("draft") and entry["draft"].get("lat") is not None and entry["draft"].get("lng") is not None:
+                d = entry["draft"]
+                return {
+                    "lat": float(d["lat"]),
+                    "lng": float(d["lng"]),
+                    "address": d.get("address", f"Location ({d['lat']:.4f}, {d['lng']:.4f})"),
+                    "updated_at": "",
+                }
+
+        # 2. Database session metadata
+        if db is not None:
+            try:
+                from app.models.whatsapp_session import WhatsAppPendingSession
+                session_obj = db.query(WhatsAppPendingSession).filter(WhatsAppPendingSession.phone == cleaned).first()
+                if session_obj and session_obj.draft_data:
+                    data = session_obj.draft_data
+                    if data.get("_meta_last_location"):
+                        loc = data["_meta_last_location"]
+                        with self._lock:
+                            entry = self._store.setdefault(cleaned, {"draft": None, "expires_at": time.time() + self.ttl_seconds})
+                            entry["last_location"] = copy.deepcopy(loc)
+                        return copy.deepcopy(loc)
+                    if data.get("lat") is not None and data.get("lng") is not None and not data.get("_is_meta_only"):
+                        loc = {
+                            "lat": float(data["lat"]),
+                            "lng": float(data["lng"]),
+                            "address": data.get("address", f"Location ({data['lat']:.4f}, {data['lng']:.4f})"),
+                            "updated_at": "",
+                        }
+                        return loc
+            except Exception as e:
+                logger.debug("Database location retrieval note: %s", e)
+
+        # 3. Citizen's latest filed incident in DB
+        if db is not None:
+            try:
+                from app.models.incident import Incident
+                user_id = f"usr-wa-{cleaned}"
+                latest_inc = db.query(Incident).filter(Incident.user_id == user_id).order_by(Incident.created_at.desc()).first()
+                if latest_inc and latest_inc.lat is not None and latest_inc.lng is not None:
+                    loc = {
+                        "lat": float(latest_inc.lat),
+                        "lng": float(latest_inc.lng),
+                        "address": latest_inc.address or f"Location ({latest_inc.lat:.4f}, {latest_inc.lng:.4f})",
+                        "updated_at": latest_inc.created_at.isoformat() if latest_inc.created_at else "",
+                    }
+                    with self._lock:
+                        entry = self._store.setdefault(cleaned, {"draft": None, "expires_at": time.time() + self.ttl_seconds})
+                        entry["last_location"] = copy.deepcopy(loc)
+                    return loc
+            except Exception as e:
+                logger.debug("Database incident location note: %s", e)
+
+        return None
+
+    def record_message(
+        self,
+        phone: str,
+        role: str,
+        content: str,
+        db: Optional[Session] = None
+    ) -> None:
+        """
+        Records a citizen or assistant message into the conversation history (sliding window of 15).
+        """
+        if not content or not content.strip():
+            return
+        cleaned = re.sub(r"[^\d]", "", phone)
+        msg_obj = {
+            "role": role,
+            "content": content.strip()[:1000],
+            "timestamp": datetime.utcnow().isoformat(),
+        }
+        with self._lock:
+            entry = self._store.setdefault(cleaned, {"draft": None, "expires_at": time.time() + self.ttl_seconds})
+            hist = entry.setdefault("history", [])
+            hist.append(msg_obj)
+            if len(hist) > 15:
+                entry["history"] = hist[-15:]
+
+        if db is not None:
+            try:
+                from app.models.whatsapp_session import WhatsAppPendingSession
+                from sqlalchemy.orm.attributes import flag_modified
+                session_obj = db.query(WhatsAppPendingSession).filter(WhatsAppPendingSession.phone == cleaned).first()
+                if session_obj:
+                    data = copy.deepcopy(session_obj.draft_data or {})
+                    db_hist = data.get("_meta_history", [])
+                    db_hist.append(msg_obj)
+                    if len(db_hist) > 15:
+                        db_hist = db_hist[-15:]
+                    data["_meta_history"] = db_hist
+                    session_obj.draft_data = data
+                    flag_modified(session_obj, "draft_data")
+                else:
+                    session_obj = WhatsAppPendingSession(
+                        phone=cleaned,
+                        draft_data={"_is_meta_only": True, "_meta_history": [msg_obj]},
+                        expires_at=time.time() + 604800,
+                    )
+                    db.add(session_obj)
+                db.commit()
+            except Exception as e:
+                logger.debug("Failed to record conversation message to DB: %s", e)
+                try:
+                    db.rollback()
+                except Exception:
+                    pass
+
+    def get_conversation_history(
+        self,
+        phone: str,
+        db: Optional[Session] = None,
+        limit: int = 10
+    ) -> List[Dict[str, str]]:
+        """
+        Returns recent conversation dialogue history in chronological order.
+        """
+        cleaned = re.sub(r"[^\d]", "", phone)
+        with self._lock:
+            entry = self._store.get(cleaned)
+            if entry and entry.get("history"):
+                return copy.deepcopy(entry["history"][-limit:])
+
+        if db is not None:
+            try:
+                from app.models.whatsapp_session import WhatsAppPendingSession
+                session_obj = db.query(WhatsAppPendingSession).filter(WhatsAppPendingSession.phone == cleaned).first()
+                if session_obj and session_obj.draft_data:
+                    db_hist = session_obj.draft_data.get("_meta_history", [])
+                    if db_hist:
+                        with self._lock:
+                            entry = self._store.setdefault(cleaned, {"draft": None, "expires_at": time.time() + self.ttl_seconds})
+                            entry["history"] = copy.deepcopy(db_hist)
+                        return copy.deepcopy(db_hist[-limit:])
+            except Exception as e:
+                logger.debug("Failed to retrieve conversation history from DB: %s", e)
+
+        return []
+
+    def record_submitted_incident(
+        self,
+        phone: str,
+        incident_data: Dict[str, Any],
+        db: Optional[Session] = None
+    ) -> None:
+        """
+        Records the citizen's most recently submitted incident for immediate conversational recall.
+        """
+        cleaned = re.sub(r"[^\d]", "", phone)
+        with self._lock:
+            entry = self._store.setdefault(cleaned, {"draft": None, "expires_at": time.time() + self.ttl_seconds})
+            entry["last_submitted"] = copy.deepcopy(incident_data)
+
+        if db is not None:
+            try:
+                from app.models.whatsapp_session import WhatsAppPendingSession
+                from sqlalchemy.orm.attributes import flag_modified
+                session_obj = db.query(WhatsAppPendingSession).filter(WhatsAppPendingSession.phone == cleaned).first()
+                if session_obj:
+                    data = copy.deepcopy(session_obj.draft_data or {})
+                    data["_meta_last_submitted"] = incident_data
+                    session_obj.draft_data = data
+                    flag_modified(session_obj, "draft_data")
+                    db.commit()
+            except Exception as e:
+                logger.debug("Failed to record submitted incident to DB: %s", e)
+
+    def get_last_submitted_incident(
+        self,
+        phone: str,
+        db: Optional[Session] = None
+    ) -> Optional[Dict[str, Any]]:
+        cleaned = re.sub(r"[^\d]", "", phone)
+        with self._lock:
+            entry = self._store.get(cleaned)
+            if entry and entry.get("last_submitted"):
+                return copy.deepcopy(entry["last_submitted"])
+
+        if db is not None:
+            try:
+                from app.models.whatsapp_session import WhatsAppPendingSession
+                session_obj = db.query(WhatsAppPendingSession).filter(WhatsAppPendingSession.phone == cleaned).first()
+                if session_obj and session_obj.draft_data:
+                    data = session_obj.draft_data
+                    if data.get("_meta_last_submitted"):
+                        return copy.deepcopy(data["_meta_last_submitted"])
+            except Exception:
+                pass
+
+        return None
 
 
 # ==============================================================================
@@ -848,6 +1216,15 @@ class WhatsAppService:
                     self._redact_secrets(f"Network failure connecting to Meta Graph API: {ne}")
                 )
 
+    async def reverse_geocode_osm(
+        self,
+        lat: float,
+        lng: float,
+        fallback_hint: Optional[str] = None
+    ) -> str:
+        """Exposes OSM reverse geocoding via service client instance."""
+        return await reverse_geocode_osm(lat=lat, lng=lng, fallback_hint=fallback_hint)
+
     # ==========================================================================
     # 1. SEND TEXT MESSAGE
     # ==========================================================================
@@ -856,7 +1233,7 @@ class WhatsAppService:
         """
         Sends a standard text message to a citizen via WhatsApp.
         Routes to Go Gateway (whatsmeow) or Meta Cloud API according to WHATSAPP_PROVIDER.
-        Returns the message ID.
+        Returns the message ID and records into conversational history.
         """
         if not text or not isinstance(text, str) or not text.strip():
             raise ValueError("Message text must be a non-empty string.")
@@ -864,7 +1241,12 @@ class WhatsAppService:
         to_phone = self._clean_recipient(recipient)
 
         if self.is_whatsmeow:
-            return await self._send_via_gateway(recipient=to_phone, message_type="text", text=text.strip())
+            msg_id = await self._send_via_gateway(recipient=to_phone, message_type="text", text=text.strip())
+            try:
+                self.pending_sessions.record_message(to_phone, "assistant", text.strip())
+            except Exception:
+                pass
+            return msg_id
 
         self._validate_credentials()
 
@@ -882,7 +1264,12 @@ class WhatsAppService:
         if not messages or "id" not in messages[0]:
             raise WhatsAppAPIError("Meta response did not contain a valid message ID.", error_data=data)
 
-        return messages[0]["id"]
+        msg_id = messages[0]["id"]
+        try:
+            self.pending_sessions.record_message(to_phone, "assistant", text.strip())
+        except Exception:
+            pass
+        return msg_id
 
     # ==========================================================================
     # 2. SEND INTERACTIVE MESSAGE (BUTTON REPLIES)
@@ -1213,23 +1600,47 @@ class WhatsAppService:
 
         # Stash draft in pending session store
         existing = self.pending_sessions.get_draft(sender_phone, db=db)
-        effective_address = (existing and existing.get("address")) or "Victoria Road Corridor (Reported via WhatsApp)"
+        last_loc = self.pending_sessions.get_last_location(sender_phone, db=db)
+
+        match_addr = None
         if caption:
             match_addr = re.search(r"(?:near|at|on|in|opposite|behind|beside)\s+([A-Za-z0-9\s,\.\-]+)", caption, re.IGNORECASE)
-            if match_addr:
-                effective_address = match_addr.group(0).strip().title()
+        extracted_addr = match_addr.group(0).strip().title() if match_addr else None
 
-        effective_lat = (existing and existing.get("lat")) or 12.9716
-        effective_lng = (existing and existing.get("lng")) or 77.5946
+        if existing and existing.get("lat") is not None and existing.get("lng") is not None:
+            effective_lat = float(existing["lat"])
+            effective_lng = float(existing["lng"])
+            effective_address = extracted_addr or existing.get("address") or (last_loc.get("address") if last_loc else f"Location ({effective_lat:.4f}, {effective_lng:.4f})")
+        elif last_loc and last_loc.get("lat") is not None and last_loc.get("lng") is not None:
+            effective_lat = float(last_loc["lat"])
+            effective_lng = float(last_loc["lng"])
+            effective_address = extracted_addr or last_loc.get("address") or f"Location ({effective_lat:.4f}, {effective_lng:.4f})"
+        else:
+            effective_lat = 12.9716
+            effective_lng = 77.5946
+            effective_address = extracted_addr or (existing.get("address") if existing else None) or "Location Pin Requested"
+
         user_desc = existing and existing.get("user_description")
         effective_desc = f"{user_desc} (AI Vision: {summary})" if user_desc else summary
+
+        addr_lower = effective_address.lower()
+        if "hyderabad" in addr_lower:
+            ward_name = "GHMC Municipal Zone"
+        elif "delhi" in addr_lower:
+            ward_name = "MCD Municipal Zone"
+        elif "mumbai" in addr_lower:
+            ward_name = "BMC Municipal Zone"
+        elif "bengaluru" in addr_lower or "bangalore" in addr_lower:
+            ward_name = "BBMP Ward 1 - Metro Health Corridor"
+        else:
+            ward_name = "Smart City Municipal Sector 1"
 
         draft_data = {
             "title": f"WhatsApp: {analysis.get('title') or cat}",
             "type": inc_type,
             "severity": sev.lower(),
             "ward_id": "w-1",
-            "ward_name": "Ward 1 - Metro Health Corridor",
+            "ward_name": ward_name,
             "lat": effective_lat,
             "lng": effective_lng,
             "address": effective_address,
@@ -1246,6 +1657,10 @@ class WhatsAppService:
         }
         self.pending_sessions.store_draft(sender_phone, draft_data, db=db)
 
+        loc_display = effective_address
+        if (effective_lat != 12.9716 or effective_lng != 77.5946) and "Location Pin Requested" not in effective_address:
+            loc_display = f"{effective_address} ({effective_lat:.4f}, {effective_lng:.4f})"
+
         # Build rich interactive confirmation message
         body_text = (
             f"🔍 *CivicSense AI Vision Analysis Complete*\n\n"
@@ -1256,7 +1671,7 @@ class WhatsAppService:
             f"⏱️ *Estimated Fix Time:* {repair_time}\n"
             f"⚠️ *Safety Risk:* {safety_risk}\n\n"
             f"📝 *Description:* {summary}\n"
-            f"📍 *Location:* {effective_address}\n\n"
+            f"📍 *Location:* {loc_display}\n\n"
             f"💡 *To update location:* Share your GPS pin or reply `Address: <street>`\n\n"
             f"Would you like to formally file this complaint with municipal authorities?"
         )
@@ -1374,6 +1789,25 @@ class WhatsAppService:
 
         db.commit()
         db.refresh(new_incident)
+
+        try:
+            self.pending_sessions.record_submitted_incident(
+                sender_phone,
+                {
+                    "id": inc_id,
+                    "title": new_incident.title,
+                    "type": new_incident.type,
+                    "status": new_incident.status,
+                    "address": new_incident.address,
+                    "lat": float(new_incident.lat),
+                    "lng": float(new_incident.lng),
+                    "created_at": new_incident.created_at.isoformat() if new_incident.created_at else datetime.utcnow().isoformat(),
+                },
+                db=db
+            )
+        except Exception:
+            pass
+
         return new_incident
 
     async def execute_confirmation_reply(
@@ -1530,43 +1964,145 @@ class WhatsAppService:
         self,
         sender_phone: str,
         query: str,
+        db: Optional[Session] = None,
     ) -> str:
         """
-        Provides intelligent, helpful conversational assistance for citizens asking civic questions.
-        Delegates to Gemini 2.5 Flash if available, with polite rule-based fallback.
+        Provides intelligent, zero-hallucination conversational civic assistance for citizens.
+        Passes exact recorded citizen GPS coordinates, live complaint tickets from PostgreSQL,
+        active complaint drafts, and multi-turn dialogue history into Gemini 2.5 Flash.
+        Guarantees accurate answers for previous GPS coordinates, previous queries, and ticket status.
         """
+        clean_phone = self._clean_recipient(sender_phone)
+        last_loc = self.pending_sessions.get_last_location(clean_phone, db=db)
+        current_draft = self.pending_sessions.get_draft(clean_phone, db=db)
+        history = self.pending_sessions.get_conversation_history(clean_phone, db=db, limit=10)
+
+        # Retrieve citizen's real filed complaints from database
+        user_incidents_text = "No prior complaints filed in the database yet."
+        user_incidents_list = []
+        if db is not None:
+            try:
+                user_id = f"usr-wa-{clean_phone}"
+                user_incidents_list = db.query(Incident).filter(Incident.user_id == user_id).order_by(Incident.created_at.desc()).limit(5).all()
+                if user_incidents_list:
+                    items = []
+                    for inc in user_incidents_list:
+                        dt_str = inc.created_at.strftime("%Y-%m-%d %H:%M") if inc.created_at else "Recent"
+                        items.append(
+                            f"- Ticket ID: #{inc.id} | Defect: {inc.title} | Status: {inc.status.upper()} | "
+                            f"Location: {inc.address} (GPS: {inc.lat:.5f}, {inc.lng:.5f}) | Date: {dt_str}"
+                        )
+                    user_incidents_text = "\n".join(items)
+            except Exception as e:
+                logger.debug("Could not query citizen incidents: %s", e)
+
+        # Assemble location facts
+        if last_loc:
+            gps_info = f"Coordinates: {last_loc['lat']:.5f}, {last_loc['lng']:.5f} | Resolved Address: {last_loc.get('address', 'Location Pin')}"
+        else:
+            gps_info = "None received yet (Citizen has not sent a GPS pin)."
+
+        # Assemble active draft facts
+        if current_draft:
+            draft_info = (
+                f"Defect: {current_draft.get('title')} | Type: {current_draft.get('type')} | "
+                f"Severity: {current_draft.get('severity')} | Address: {current_draft.get('address')} | "
+                f"Coordinates: ({current_draft.get('lat')}, {current_draft.get('lng')})"
+            )
+        else:
+            draft_info = "No active draft in progress."
+
+        # Format conversation history
+        history_lines = []
+        for h in history:
+            role_name = "Citizen" if h.get("role") == "user" else "Assistant"
+            history_lines.append(f"{role_name}: {h.get('content')}")
+        dialogue_history = "\n".join(history_lines) if history_lines else "No previous messages."
+
         gemini_client, current_key = AIService._get_gemini_client()
         if gemini_client and current_key:
             try:
+                coords_str = f"({last_loc['lat']:.5f}, {last_loc['lng']:.5f})" if last_loc else "none"
                 system_instruction = (
-                    "You are CivicSense AI, the official intelligent municipal civic assistant for the city of Bengaluru.\n"
-                    "Your duties:\n"
-                    "1. Help citizens report civic issues (potholes, road damage, water leaks, garbage dumps, broken streetlights, clogged drains).\n"
-                    "2. Explain municipal departments accurately (BBMP for roads & garbage, BWSSB for water & drainage, BESCOM for streetlights & power).\n"
-                    "3. Format responses neatly for WhatsApp with bold headers, concise bullet points, and friendly emojis.\n"
-                    "4. Keep replies concise (2 to 4 sentences maximum), polite, and actionable on mobile.\n"
-                    "5. Remind users they can simply send a photo here on WhatsApp to report any problem immediately.\n"
-                    "6. If the user writes in Hindi, Kannada, Telugu, or Hinglish, reply politely in the same language or friendly English.\n"
-                    "7. Never fabricate complaint IDs or personal contact information."
+                    "You are CivicSense AI, the official, intelligent municipal civic assistant for smart city infrastructure management.\n"
+                    "CRITICAL ANTI-HALLUCINATION INSTRUCTIONS:\n"
+                    "1. ZERO HALLUCINATIONS: You must answer questions based STRICTLY on the GROUND TRUTH CITIZEN CONTEXT provided below.\n"
+                    "2. GPS & LOCATION INQUIRIES: If the citizen asks what their GPS is, what coordinates they sent, where their location is, or what address was captured:\n"
+                    f"   - If coordinates are in the context, state them EXACTLY: coordinates {coords_str} and exact resolved address.\n"
+                    "   - NEVER fabricate coordinates, and NEVER default to Bengaluru, Victoria Road, or any other fictitious city unless that exact city is in the GPS context.\n"
+                    "   - If no GPS has been provided yet, politely instruct them to tap the WhatsApp attachment icon (📎 or ➕) and select 'Location' -> 'Send your current location'.\n"
+                    "3. PREVIOUS QUESTIONS & COMPLAINT HISTORY: Read the 'Past Submitted Tickets' and 'Recent Conversation History' carefully. If the citizen asks about earlier messages, what they said, what defect they reported, or ticket status, answer with 100% precision using the facts provided.\n"
+                    "4. MULTI-CITY SUPPORT: CivicSense AI operates across all smart cities and municipalities in India and worldwide (including Hyderabad/GHMC, Delhi/MCD, Mumbai/BMC, Bengaluru/BBMP, Pune/PMC, Chennai/GCC, etc.). Never assume the citizen is in Bengaluru unless their real GPS coordinates or message explicitly state so.\n"
+                    "5. FORMATTING: Use WhatsApp-friendly formatting: bold headings, concise bullet points, and friendly emojis. 2 to 4 sentences maximum.\n"
+                    "6. GROUND TRUTH CITIZEN CONTEXT:\n"
+                    f"• Citizen Phone: {clean_phone}\n"
+                    f"• Recorded GPS Location: {gps_info}\n"
+                    f"• Active Draft: {draft_info}\n"
+                    f"• Past Submitted Tickets:\n{user_incidents_text}\n"
+                    f"• Recent Conversation History:\n{dialogue_history}\n"
                 )
                 from google.genai import types
                 res = gemini_client.models.generate_content(
                     model=settings.GEMINI_MODEL,
-                    contents=f"{system_instruction}\n\nCitizen: {query}\nCivic Assistant:",
+                    contents=f"{system_instruction}\n\nCitizen Query: {query}\nCivic Assistant:",
                 )
                 if res and res.text:
                     return res.text.strip()
             except Exception as e:
                 logger.warning("Gemini conversational assistant note: %s", e)
 
-        # Resilient baseline fallback
+        # High-precision, zero-hallucination rule-based fallback
+        q_lower = query.strip().lower()
+
+        # 1. Location / GPS questions
+        if any(w in q_lower for w in ("gps", "location", "coordinate", "coordinates", "where am i", "my location", "pinned location", "lat", "lng", "where was")):
+            if last_loc:
+                return (
+                    f"📍 *Your Recorded GPS Location*\n\n"
+                    f"• *Coordinates:* {last_loc['lat']:.5f}, {last_loc['lng']:.5f}\n"
+                    f"• *Resolved Address:* {last_loc.get('address', 'Pinned Location')}\n\n"
+                    f"💡 To update your location, tap 📎/➕ and send a new GPS location pin or reply `Address: <street>`."
+                )
+            else:
+                return (
+                    "📍 *No GPS Location Pin Recorded*\n\n"
+                    "You haven't shared your GPS location pin yet.\n\n"
+                    "To share your location, tap the attachment icon (📎 or ➕) on WhatsApp and choose *Location* -> *Send your current location*."
+                )
+
+        # 2. Previous complaints / History questions
+        if any(w in q_lower for w in ("history", "my complaint", "what did i send", "what did i report", "previous", "earlier", "past ticket", "status")):
+            if user_incidents_list:
+                items = "\n".join([
+                    f"• *Ticket #{inc.id}*: {inc.title}\n  Status: *{inc.status.upper()}* | 📍 {inc.address}"
+                    for inc in user_incidents_list[:3]
+                ])
+                return f"📋 *Your Submitted Complaints*\n\n{items}\n\nReply `track <Ticket ID>` for real-time crew updates!"
+            elif current_draft:
+                return (
+                    f"📝 *Active Draft in Progress*\n\n"
+                    f"• *Defect:* {current_draft.get('title')}\n"
+                    f"• *Location:* {current_draft.get('address')}\n\n"
+                    f"Reply *CONFIRM* to submit or *CANCEL* to discard."
+                )
+            elif last_loc:
+                return (
+                    f"You have not submitted any complaints yet, but I have your recorded location at:\n"
+                    f"📍 *{last_loc.get('address')}* ({last_loc['lat']:.5f}, {last_loc['lng']:.5f})\n\n"
+                    f"Send a photograph or description of any civic defect to file a report!"
+                )
+            else:
+                return "You have not submitted any complaints yet. Send a photograph or describe any civic defect (potholes, garbage, water leaks) to get started! 😊"
+
+        # 3. Universal friendly concierge
         return (
-            "🤖 *CivicSense AI Municipal Concierge*\n\n"
-            "I am here 24/7 to help you report and track municipal infrastructure defects across Bengaluru.\n\n"
-            "📸 *To report an issue:* Simply send a photograph of the defect.\n"
-            "🔍 *To track a ticket:* Reply `track <Complaint ID>`\n"
-            "📋 *To view your history:* Reply `my complaints`\n\n"
-            "Feel free to ask any civic question or send a photo to get started! 😊"
+            "🤖 *CivicSense AI Smart City Concierge*\n\n"
+            "I am here 24/7 to help you report, track, and resolve municipal infrastructure issues across your city.\n\n"
+            "📸 *Report:* Send a photograph of the defect\n"
+            "📍 *Location:* Send your WhatsApp GPS pin anytime\n"
+            "🔍 *Track:* Reply `track <Ticket ID>`\n"
+            "📋 *History:* Reply `my complaints`\n\n"
+            "How can I assist you with your city's civic infrastructure today? 😊"
         )
 
     # ==========================================================================
@@ -1582,8 +2118,9 @@ class WhatsAppService:
         """
         Processes citizen natural conversational complaints:
         1. Classifies civic issue from text using keywords / Gemini heuristics.
-        2. Stashes conversational draft in PendingSessionStore (PostgreSQL-backed with in-memory fallback).
-        3. Prompts citizen to share a photograph or GPS location.
+        2. Preserves any previously pinned GPS coordinates or active draft location.
+        3. Stashes conversational draft in PendingSessionStore.
+        4. Prompts citizen to share a photograph or GPS location.
         """
         clean_text = text.strip()
         lower = clean_text.lower()
@@ -1617,20 +2154,47 @@ class WhatsAppService:
             inc_type = "road_collapse"
             sev = "critical"
 
-        address_hint = "Bengaluru Urban Municipal Corridor"
+        # Check existing draft or recorded last location
+        existing = self.pending_sessions.get_draft(sender_phone, db=db)
+        last_loc = self.pending_sessions.get_last_location(sender_phone, db=db)
+
         match_addr = re.search(r"(?:near|at|on|in|opposite|behind|beside)\s+([A-Za-z0-9\s,\.\-]+)", clean_text, re.IGNORECASE)
-        if match_addr:
-            address_hint = match_addr.group(0).strip().title()
+        extracted_addr = match_addr.group(0).strip().title() if match_addr else None
+
+        if existing and existing.get("lat") is not None and existing.get("lng") is not None:
+            effective_lat = float(existing["lat"])
+            effective_lng = float(existing["lng"])
+            effective_address = extracted_addr or existing.get("address") or (last_loc.get("address") if last_loc else f"Location ({effective_lat:.4f}, {effective_lng:.4f})")
+        elif last_loc and last_loc.get("lat") is not None and last_loc.get("lng") is not None:
+            effective_lat = float(last_loc["lat"])
+            effective_lng = float(last_loc["lng"])
+            effective_address = extracted_addr or last_loc.get("address") or f"Location ({effective_lat:.4f}, {effective_lng:.4f})"
+        else:
+            effective_lat = 12.9716
+            effective_lng = 77.5946
+            effective_address = extracted_addr or "Location Pin Requested"
+
+        addr_lower = effective_address.lower()
+        if "hyderabad" in addr_lower:
+            ward_name = "GHMC Municipal Zone"
+        elif "delhi" in addr_lower:
+            ward_name = "MCD Municipal Zone"
+        elif "mumbai" in addr_lower:
+            ward_name = "BMC Municipal Zone"
+        elif "bengaluru" in addr_lower or "bangalore" in addr_lower:
+            ward_name = "BBMP Ward 1 - Metro Health Corridor"
+        else:
+            ward_name = "Smart City Municipal Sector 1"
 
         draft_data = {
             "title": f"WhatsApp: {cat} Reported",
             "type": inc_type,
             "severity": sev,
             "ward_id": "w-1",
-            "ward_name": "Ward 1 - Metro Health Corridor",
-            "lat": 12.9716,
-            "lng": 77.5946,
-            "address": address_hint,
+            "ward_name": ward_name,
+            "lat": effective_lat,
+            "lng": effective_lng,
+            "address": effective_address,
             "priority_score": 75 if sev == "medium" else 85 if sev == "high" else 95,
             "estimated_repair_cost": 35000.0,
             "saved_early_intervention": 140000.0,
@@ -1645,11 +2209,15 @@ class WhatsAppService:
         }
         self.pending_sessions.store_draft(sender_phone, draft_data, db=db)
 
+        loc_hint = effective_address
+        if (effective_lat != 12.9716 or effective_lng != 77.5946) and "Location Pin Requested" not in effective_address:
+            loc_hint = f"{effective_address} ({effective_lat:.4f}, {effective_lng:.4f})"
+
         prompt = (
             f"📝 *Civic Complaint Drafted*\n\n"
             f"• *Issue Identified:* {cat}\n"
             f"• *Severity Estimate:* {sev.title()}\n"
-            f"• *Location Hint:* {address_hint}\n\n"
+            f"• *Location:* {loc_hint}\n\n"
             f"📸 *Please share a photo* of the issue so our AI can inspect the damage and calculate repair costs.\n"
             f"📍 Or share your *GPS Location pin*.\n\n"
             f"Alternatively, reply *CONFIRM* to submit as-is or *CANCEL* to discard."
@@ -1694,22 +2262,31 @@ class WhatsAppService:
         address: Optional[str] = None,
         db: Optional[Session] = None,
     ) -> bool:
-        """Updates GPS coordinates and optional address on pending draft."""
+        """Updates GPS coordinates and resolved address on pending draft."""
+        # 1. Reverse-geocode with OSM Nominatim if address is missing or generic
+        if not address or address.lower().startswith("location pin") or address.lower().startswith("pinned"):
+            resolved_address = await reverse_geocode_osm(lat, lng, fallback_hint=address)
+        else:
+            resolved_address = address
+
+        # 2. Record to persistent location store
+        self.pending_sessions.record_location(sender_phone, lat=lat, lng=lng, address=resolved_address, db=db)
+
+        # 3. Update active draft if present
         draft = self.pending_sessions.get_draft(sender_phone, db=db)
         if not draft:
             return False
 
-        draft["lat"] = lat
-        draft["lng"] = lng
-        if address:
-            draft["address"] = address
-
+        draft["lat"] = float(lat)
+        draft["lng"] = float(lng)
+        draft["address"] = resolved_address
         self.pending_sessions.store_draft(sender_phone, draft, db=db)
 
         msg = (
             f"📍 *GPS Location Pin Received*\n\n"
-            f"• Coordinates: {lat:.4f}, {lng:.4f}\n"
-            f"• Address: {draft.get('address', 'Pinned Location')}\n\n"
+            f"• *Coordinates:* {float(lat):.5f}, {float(lng):.5f}\n"
+            f"• *Resolved Address:* {resolved_address}\n"
+            f"• *Issue:* {draft.get('title', 'Civic Defect')}\n\n"
             f"Reply *CONFIRM* to submit your report or *CANCEL* to discard."
         )
         await self.send_text_message(sender_phone, msg)
@@ -1850,7 +2427,7 @@ class WhatsAppService:
             f"• *Complaint ID:* `{inc.id}`\n"
             f"• *Rating Recorded:* {'⭐' * stars} ({stars}/5)\n"
             f"• *Comments:* {comment}\n\n"
-            f"Your feedback helps us improve municipal infrastructure response times across Bengaluru."
+            f"Your feedback helps us improve municipal infrastructure response times across our smart city network."
         )
         await self.send_text_message(sender_phone, msg)
 

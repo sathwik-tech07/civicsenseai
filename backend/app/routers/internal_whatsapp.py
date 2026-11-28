@@ -184,6 +184,12 @@ async def process_gateway_inbound_event(event: GatewayInboundEvent) -> None:
             logger.info("[WHATSAPP_INBOUND_TEXT] from=%s raw_text='%s'", sender_phone, raw_text)
             user_role = whatsapp_service.get_user_role(db, sender_phone)
 
+            # Record citizen inbound message in conversational history
+            try:
+                whatsapp_service.pending_sessions.record_message(sender_phone, "user", raw_text, db=db)
+            except Exception:
+                pass
+
             # A. Staff Device Authentication & Secure OTP Linking
             auth_match = re.match(
                 r"^(?:staff\s+(?:login|link|verify)|(?:engineer|commissioner|admin)\s+(?:login|link|verify)|link)\s+(\S+)(?:\s+(.+))?$",
@@ -392,7 +398,7 @@ async def process_gateway_inbound_event(event: GatewayInboundEvent) -> None:
             # P. General Conversational Civic Assistance via Gemini 2.5 Flash
             else:
                 logger.info("[WHATSAPP_ROUTING] Invoking conversational assistant for %s ('%s')", sender_phone, raw_text)
-                reply = await whatsapp_service.generate_conversational_reply(sender_phone, raw_text)
+                reply = await whatsapp_service.generate_conversational_reply(sender_phone, raw_text, db=db)
                 await whatsapp_service.send_text_message(sender_phone, reply)
 
         # 2. Image Messages (Complaint Reporting, Resolution Evidence, or Supplemental Photo)
@@ -485,32 +491,51 @@ async def process_gateway_inbound_event(event: GatewayInboundEvent) -> None:
 
         # 3. Location Messages
         elif msg.type == "location" and msg.location:
+            lat = float(msg.location.latitude)
+            lng = float(msg.location.longitude)
+            loc_addr = await whatsapp_service.reverse_geocode_osm(
+                lat=lat,
+                lng=lng,
+                fallback_hint=msg.location.address or msg.location.name,
+            )
+            # Record persistent GPS coordinates and user action in conversational memory
+            whatsapp_service.pending_sessions.record_location(
+                sender_phone, lat=lat, lng=lng, address=loc_addr, db=db
+            )
+            try:
+                whatsapp_service.pending_sessions.record_message(
+                    sender_phone, "user", f"[Sent Location Pin: ({lat:.5f}, {lng:.5f}) - {loc_addr}]", db=db
+                )
+            except Exception:
+                pass
+
             draft = whatsapp_service.pending_sessions.get_draft(sender_phone, db=db)
             if draft:
-                loc_addr = msg.location.address or msg.location.name
                 await whatsapp_service.update_draft_location(
                     sender_phone,
-                    lat=msg.location.latitude,
-                    lng=msg.location.longitude,
+                    lat=lat,
+                    lng=lng,
                     address=loc_addr,
                     db=db,
                 )
             else:
-                loc_addr = msg.location.address or msg.location.name or "Pinned Location (Reported via WhatsApp)"
                 whatsapp_service.pending_sessions.store_draft(
                     sender_phone,
                     {
-                        "lat": msg.location.latitude,
-                        "lng": msg.location.longitude,
+                        "lat": lat,
+                        "lng": lng,
                         "address": loc_addr,
                         "status": "awaiting_photo_or_description",
                     },
                     db=db,
                 )
-                await whatsapp_service.send_text_message(
-                    sender_phone,
-                    f"📍 Location received ({loc_addr})! Please send a photograph or description of the civic problem to file your report.",
+                ack_msg = (
+                    f"📍 *GPS Location Pin Received!*\n\n"
+                    f"• *Coordinates:* {lat:.5f}, {lng:.5f}\n"
+                    f"• *Resolved Location:* {loc_addr}\n\n"
+                    f"📸 Please send a photograph or description of the civic problem to file your report."
                 )
+                await whatsapp_service.send_text_message(sender_phone, ack_msg)
 
         else:
             logger.info("[WHATSAPP_FALLBACK] Non-text/non-photo message type='%s' from=%s, dispatching format guidance", msg.type, sender_phone)

@@ -36,10 +36,10 @@ router = APIRouter(prefix="/whatsapp", tags=["Meta WhatsApp Cloud API Webhook"])
 # Interactive Welcome Message for CivicSense AI
 WELCOME_MESSAGE = (
     "👋 *Welcome to CivicSense AI — Smart City Civic Assistance*\n\n"
-    "I can help you report and track municipal infrastructure problems across Bengaluru.\n\n"
+    "I can help you report and track municipal infrastructure problems across your city.\n\n"
     "📸 *How to Report an Issue:*\n"
     "• Send a photo of the defect (pothole, water leak, garbage, broken light).\n"
-    "• Or describe the issue in words (e.g. *'Big pothole near MG Road'*).\n"
+    "• Or describe the issue in words (e.g. *'Big pothole near main road'*).\n"
     "• Share your GPS location pin or type your address.\n\n"
     "🔍 *Tracking & Citizen Services:*\n"
     "• `track <Complaint ID>` — Check live progress and assigned crew\n"
@@ -262,6 +262,12 @@ async def process_inbound_messages(payload: MetaWebhookPayload) -> None:
                             lower_text = raw_text.lower()
                             user_role = whatsapp_service.get_user_role(db, sender_phone)
 
+                            # Record citizen inbound message in conversational history
+                            try:
+                                whatsapp_service.pending_sessions.record_message(sender_phone, "user", raw_text, db=db)
+                            except Exception:
+                                pass
+
                             # A. Staff Device Authentication & Secure OTP Linking
                             auth_match = re.match(
                                 r"^(?:staff\s+(?:login|link|verify)|(?:engineer|commissioner|admin)\s+(?:login|link|verify)|link)\s+(\S+)(?:\s+(.+))?$",
@@ -415,7 +421,7 @@ async def process_inbound_messages(payload: MetaWebhookPayload) -> None:
 
                             # M. General Conversational Civic Assistance via Gemini 2.5 Flash
                             else:
-                                reply = await whatsapp_service.generate_conversational_reply(sender_phone, raw_text)
+                                reply = await whatsapp_service.generate_conversational_reply(sender_phone, raw_text, db=db)
                                 await whatsapp_service.send_text_message(sender_phone, reply)
 
                         # ------------------------------------------------------
@@ -523,28 +529,47 @@ async def process_inbound_messages(payload: MetaWebhookPayload) -> None:
                         # 4. Location Messages
                         # ------------------------------------------------------
                         elif msg.type == "location" and msg.location:
+                            lat = float(msg.location.latitude)
+                            lng = float(msg.location.longitude)
+                            loc_addr = await whatsapp_service.reverse_geocode_osm(
+                                lat=lat,
+                                lng=lng,
+                                fallback_hint=msg.location.address or msg.location.name,
+                            )
+                            # Record persistent GPS coordinates and user action in conversational memory
+                            whatsapp_service.pending_sessions.record_location(
+                                sender_phone, lat=lat, lng=lng, address=loc_addr, db=db
+                            )
+                            try:
+                                whatsapp_service.pending_sessions.record_message(
+                                    sender_phone, "user", f"[Sent Location Pin: ({lat:.5f}, {lng:.5f}) - {loc_addr}]", db=db
+                                )
+                            except Exception:
+                                pass
+
                             draft = whatsapp_service.pending_sessions.get_draft(sender_phone, db=db)
                             if draft:
-                                loc_addr = msg.location.address or msg.location.name
                                 await whatsapp_service.update_draft_location(
                                     sender_phone,
-                                    lat=msg.location.latitude,
-                                    lng=msg.location.longitude,
+                                    lat=lat,
+                                    lng=lng,
                                     address=loc_addr,
                                     db=db
                                 )
                             else:
-                                loc_addr = msg.location.address or msg.location.name or "Pinned Location (Reported via WhatsApp)"
                                 whatsapp_service.pending_sessions.store_draft(sender_phone, {
-                                    "lat": msg.location.latitude,
-                                    "lng": msg.location.longitude,
+                                    "lat": lat,
+                                    "lng": lng,
                                     "address": loc_addr,
                                     "status": "awaiting_photo_or_description",
                                 }, db=db)
-                                await whatsapp_service.send_text_message(
-                                    sender_phone,
-                                    f"📍 Location received ({loc_addr})! Please send a photograph or description of the civic problem to file your report."
+                                ack_msg = (
+                                    f"📍 *GPS Location Pin Received!*\n\n"
+                                    f"• *Coordinates:* {lat:.5f}, {lng:.5f}\n"
+                                    f"• *Resolved Location:* {loc_addr}\n\n"
+                                    f"📸 Please send a photograph or description of the civic problem to file your report."
                                 )
+                                await whatsapp_service.send_text_message(sender_phone, ack_msg)
 
                         # ------------------------------------------------------
                         # 5. Unsupported / Other Messages
