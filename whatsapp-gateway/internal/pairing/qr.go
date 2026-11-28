@@ -37,8 +37,13 @@ var (
 
 // GetQRState returns a copy of current pairing state.
 func GetQRState() QRState {
-	qrMu.RLock()
-	defer qrMu.RUnlock()
+	qrMu.Lock()
+	defer qrMu.Unlock()
+	if globalQRState.Status == StatusQRReady && !globalQRState.ExpiresAt.IsZero() && time.Now().UTC().After(globalQRState.ExpiresAt) {
+		globalQRState.Status = StatusTimedOut
+		globalQRState.QRCode = ""
+		globalQRState.QRCodePNG = ""
+	}
 	return globalQRState
 }
 

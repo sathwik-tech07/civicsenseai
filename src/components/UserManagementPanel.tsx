@@ -858,14 +858,16 @@ export const UserManagementPanel: React.FC = () => {
                 width: 44,
                 height: 44,
                 borderRadius: 12,
-                background: waStatus?.connected
+                background: (waStatus?.logged_in || waStatus?.status === 'paired')
                   ? 'rgba(16, 185, 129, 0.15)'
-                  : 'rgba(245, 158, 11, 0.15)',
-                border: `1px solid ${waStatus?.connected ? '#10B981' : '#F59E0B'}`,
+                  : waStatus?.connected
+                    ? 'rgba(0, 212, 255, 0.15)'
+                    : 'rgba(245, 158, 11, 0.15)',
+                border: `1px solid ${(waStatus?.logged_in || waStatus?.status === 'paired') ? '#10B981' : waStatus?.connected ? '#00D4FF' : '#F59E0B'}`,
                 display: 'flex',
                 alignItems: 'center',
                 justifyContent: 'center',
-                color: waStatus?.connected ? '#10B981' : '#F59E0B',
+                color: (waStatus?.logged_in || waStatus?.status === 'paired') ? '#10B981' : waStatus?.connected ? '#00D4FF' : '#F59E0B',
               }}>
                 {waStatus?.connected ? <Wifi size={22} /> : <WifiOff size={22} />}
               </div>
@@ -877,11 +879,13 @@ export const UserManagementPanel: React.FC = () => {
                     fontWeight: 700,
                     padding: '2px 10px',
                     borderRadius: 20,
-                    background: waStatus?.connected
+                    background: (waStatus?.logged_in || waStatus?.status === 'paired')
                       ? 'rgba(16, 185, 129, 0.2)'
-                      : 'rgba(245, 158, 11, 0.2)',
-                    color: waStatus?.connected ? '#34D399' : '#FBBF24',
-                    border: `1px solid ${waStatus?.connected ? 'rgba(16, 185, 129, 0.4)' : 'rgba(245, 158, 11, 0.4)'}`,
+                      : waStatus?.connected
+                        ? 'rgba(0, 212, 255, 0.2)'
+                        : 'rgba(245, 158, 11, 0.2)',
+                    color: (waStatus?.logged_in || waStatus?.status === 'paired') ? '#34D399' : waStatus?.connected ? '#00D4FF' : '#FBBF24',
+                    border: `1px solid ${(waStatus?.logged_in || waStatus?.status === 'paired') ? 'rgba(16, 185, 129, 0.4)' : waStatus?.connected ? 'rgba(0, 212, 255, 0.4)' : 'rgba(245, 158, 11, 0.4)'}`,
                   }}>
                     {waStatus?.status?.toUpperCase() || 'OFFLINE'}
                   </span>
@@ -973,9 +977,19 @@ export const UserManagementPanel: React.FC = () => {
             {[
               {
                 label: 'Connection State',
-                value: (waStatus?.connected || waStatus?.logged_in) ? 'Online & Linked' : 'Awaiting Connection',
-                color: (waStatus?.connected || waStatus?.logged_in) ? '#10B981' : '#F59E0B',
-                desc: (waStatus?.jid || (waStatus as any)?.device_jid) ? `JID: ${waStatus?.jid || (waStatus as any)?.device_jid}` : 'No paired device JID',
+                value: (waStatus?.logged_in || waStatus?.status === 'paired' || waQR?.status === 'paired')
+                  ? 'Paired & Linked'
+                  : waStatus?.connected
+                    ? 'Awaiting Scan'
+                    : 'Awaiting Connection',
+                color: (waStatus?.logged_in || waStatus?.status === 'paired' || waQR?.status === 'paired')
+                  ? '#10B981'
+                  : waStatus?.connected
+                    ? '#00D4FF'
+                    : '#F59E0B',
+                desc: (waStatus?.jid || (waStatus as any)?.device_jid)
+                  ? `JID: ${waStatus?.jid || (waStatus as any)?.device_jid}`
+                  : (waStatus?.connected ? 'Scan QR Code to Link' : 'No paired device JID'),
               },
               {
                 label: 'Memory Allocation',
@@ -1029,7 +1043,7 @@ export const UserManagementPanel: React.FC = () => {
             alignItems: 'center',
             textAlign: 'center',
           }}>
-            {(waStatus?.logged_in || waStatus?.connected || waQR?.status === 'paired') ? (
+            {(waStatus?.logged_in || waStatus?.status === 'paired' || waQR?.status === 'paired') ? (
               <div style={{ maxWidth: 480, padding: 10 }}>
                 <div style={{
                   width: 72,
