@@ -189,7 +189,7 @@ func (mr *MessageReceiver) HandleIncomingMessage(evt *events.Message) {
 		inboundMsg.Image = mediaMsg
 	}
 
-	// 3. Location message
+	// 3. Location message (static pin or live location share)
 	if locMsg := msgContent.GetLocationMessage(); locMsg != nil {
 		inboundMsg.Type = "location"
 		inboundMsg.Location = &appEvents.LocationMessage{
@@ -197,6 +197,14 @@ func (mr *MessageReceiver) HandleIncomingMessage(evt *events.Message) {
 			Longitude: locMsg.GetDegreesLongitude(),
 			Name:      locMsg.GetName(),
 			Address:   locMsg.GetAddress(),
+		}
+	} else if liveLocMsg := msgContent.GetLiveLocationMessage(); liveLocMsg != nil {
+		inboundMsg.Type = "location"
+		inboundMsg.Location = &appEvents.LocationMessage{
+			Latitude:  liveLocMsg.GetDegreesLatitude(),
+			Longitude: liveLocMsg.GetDegreesLongitude(),
+			Name:      "Live Location",
+			Address:   liveLocMsg.GetCaption(),
 		}
 	}
 

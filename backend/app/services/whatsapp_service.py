@@ -154,6 +154,53 @@ async def reverse_geocode_osm(
     return f"Location ({float(lat):.4f}, {float(lng):.4f})"
 
 
+_OSM_FORWARD_CACHE: Dict[str, Tuple[float, float, str]] = {}
+
+async def forward_geocode_osm(address_query: str) -> Optional[Tuple[float, float, str]]:
+    """
+    Forward-geocodes a text address or landmark into exact GPS coordinates (lat, lng, formatted_address)
+    using OpenStreetMap Nominatim.
+    """
+    clean_q = address_query.strip()
+    if len(clean_q) < 3:
+        return None
+    cache_key = clean_q.lower()
+    if cache_key in _OSM_FORWARD_CACHE:
+        return _OSM_FORWARD_CACHE[cache_key]
+
+    import urllib.parse
+    encoded = urllib.parse.quote(clean_q)
+    url = f"https://nominatim.openstreetmap.org/search?q={encoded}&format=json&addressdetails=1&limit=1"
+    headers = {
+        "User-Agent": "CivicSense-AI/2.0 (civicsense.ai; municipal-operations)",
+        "Accept": "application/json",
+    }
+    try:
+        async with httpx.AsyncClient(timeout=4.0) as client:
+            resp = await client.get(url, headers=headers)
+            if resp.status_code == 200:
+                data = resp.json()
+                if data and len(data) > 0:
+                    item = data[0]
+                    lat = float(item["lat"])
+                    lng = float(item["lon"])
+                    display = item.get("display_name", clean_q)
+                    addr = item.get("address", {})
+                    parts = []
+                    for k in ["road", "neighbourhood", "suburb", "city_district", "city", "town", "village", "municipality", "state", "postcode"]:
+                        val = addr.get(k)
+                        if val and val not in parts:
+                            parts.append(val)
+                    formatted = ", ".join(parts) if parts else display
+                    res = (lat, lng, formatted)
+                    _OSM_FORWARD_CACHE[cache_key] = res
+                    return res
+    except Exception as e:
+        logger.debug("OSM Nominatim forward geocode note for '%s': %s", clean_q, e)
+
+    return None
+
+
 # ==============================================================================
 # PENDING COMPLAINT SESSION STORE (THREAD-SAFE WITH CONVERSATIONAL MEMORY & TTL)
 # ==============================================================================
@@ -1225,6 +1272,13 @@ class WhatsAppService:
         """Exposes OSM reverse geocoding via service client instance."""
         return await reverse_geocode_osm(lat=lat, lng=lng, fallback_hint=fallback_hint)
 
+    async def forward_geocode_osm(
+        self,
+        address_query: str
+    ) -> Optional[Tuple[float, float, str]]:
+        """Exposes OSM forward geocoding via service client instance."""
+        return await forward_geocode_osm(address_query)
+
     # ==========================================================================
     # 1. SEND TEXT MESSAGE
     # ==========================================================================
@@ -2018,6 +2072,32 @@ class WhatsAppService:
             role_name = "Citizen" if h.get("role") == "user" else "Assistant"
             history_lines.append(f"{role_name}: {h.get('content')}")
         dialogue_history = "\n".join(history_lines) if history_lines else "No previous messages."
+
+        q_lower = query.strip().lower()
+
+        # Deterministic zero-hallucination GPS inquiry handler (reads exact device record)
+        if any(phrase in q_lower for phrase in (
+            "what is my gps", "my gps", "what is my location", "my location", "where am i",
+            "current gps", "current location", "pinned location", "tell my gps", "tell the current one",
+            "identify gps", "what's my gps", "what's my location", "where is my location", "show my gps",
+            "what gps", "which gps", "check my gps", "check location", "where am i located"
+        )):
+            if last_loc and last_loc.get("lat") is not None and last_loc.get("lng") is not None:
+                return (
+                    f"📍 *Your Current GPS Location*\n\n"
+                    f"• *Coordinates:* {last_loc['lat']:.5f}, {last_loc['lng']:.5f}\n"
+                    f"• *Resolved Location:* {last_loc.get('address', 'Location Pin')}\n\n"
+                    f"💡 This is the exact location captured from your WhatsApp device. To update it, tap 📎/➕ and select *Location* -> *Send your current location*."
+                )
+            else:
+                return (
+                    "📍 *No GPS Location Pin Shared Yet*\n\n"
+                    "I have not received your current GPS location pin yet.\n\n"
+                    "👉 To share your exact location:\n"
+                    "1. Tap the attachment icon (📎 on Android or ➕ on iPhone).\n"
+                    "2. Select *Location* -> *Send your current location*.\n\n"
+                    "Or reply with your street address (e.g. `Address: Indiranagar, Bengaluru` or `Address: Madhapur, Hyderabad`)."
+                )
 
         gemini_client, current_key = AIService._get_gemini_client()
         if gemini_client and current_key:
