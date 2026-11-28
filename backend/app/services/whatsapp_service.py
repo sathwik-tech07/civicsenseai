@@ -712,6 +712,8 @@ class WhatsAppService:
         headers = {
             "Authorization": f"Bearer {secret}",
             "Content-Type": "application/json",
+            "User-Agent": "CivicSense-Internal-Gateway-Bridge/1.0",
+            "Accept": "application/json",
         }
 
         logger.info("[WHATSAPP_OUTBOUND_DISPATCH] Dispatching %s to recipient=%s via %s", message_type, recipient, endpoint)
