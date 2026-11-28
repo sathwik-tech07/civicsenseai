@@ -140,7 +140,7 @@ export async function downloadIncidentPDFReport(incident: Incident, mode: Export
           <!-- Bounding Box Overlay -->
           <div style="position: absolute; top: 22%; left: 24%; width: 50%; height: 50%; border: 2px dashed #00D4FF; background: rgba(0, 212, 255, 0.15); box-sizing: border-box;">
             <div style="position: absolute; top: -20px; left: -2px; background: #00D4FF; color: #000; font-size: 9px; font-weight: 800; padding: 2px 6px; font-family: monospace;">
-              YOLOv11x / Gemini Flash ${incident.xai.cvConfidence}%
+              YOLOv11x / Vision Core ${incident.xai.cvConfidence}%
             </div>
           </div>
         </div>

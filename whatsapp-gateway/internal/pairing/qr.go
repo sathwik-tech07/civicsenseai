@@ -11,11 +11,12 @@ import (
 type PairStatus string
 
 const (
-	StatusIdle     PairStatus = "idle"
-	StatusQRReady  PairStatus = "qr_ready"
-	StatusPaired   PairStatus = "paired"
-	StatusTimedOut PairStatus = "timeout"
-	StatusFailed   PairStatus = "failed"
+	StatusIdle       PairStatus = "idle"
+	StatusConnecting PairStatus = "connecting"
+	StatusQRReady    PairStatus = "qr_ready"
+	StatusPaired     PairStatus = "paired"
+	StatusTimedOut   PairStatus = "timeout"
+	StatusFailed     PairStatus = "failed"
 )
 
 // QRState tracks the latest pairing QR code and state.
@@ -36,8 +37,13 @@ var (
 
 // GetQRState returns a copy of current pairing state.
 func GetQRState() QRState {
-	qrMu.RLock()
-	defer qrMu.RUnlock()
+	qrMu.Lock()
+	defer qrMu.Unlock()
+	if globalQRState.Status == StatusQRReady && !globalQRState.ExpiresAt.IsZero() && time.Now().UTC().After(globalQRState.ExpiresAt) {
+		globalQRState.Status = StatusTimedOut
+		globalQRState.QRCode = ""
+		globalQRState.QRCodePNG = ""
+	}
 	return globalQRState
 }
 

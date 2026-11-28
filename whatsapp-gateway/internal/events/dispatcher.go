@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 
 	"civicsense/whatsapp-gateway/internal/logging"
@@ -22,7 +23,7 @@ type Dispatcher struct {
 
 func NewDispatcher(fastAPIURL, secret string) *Dispatcher {
 	return &Dispatcher{
-		fastAPIURL: fastAPIURL,
+		fastAPIURL: strings.TrimRight(strings.TrimSpace(fastAPIURL), "/"),
 		secret:     secret,
 		client: &http.Client{
 			Timeout: 30 * time.Second,
@@ -47,6 +48,8 @@ func (d *Dispatcher) DispatchEvent(ctx context.Context, evt *InboundEvent) error
 	}
 
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("User-Agent", "CivicSense-Internal-Gateway-Bridge/1.0")
+	req.Header.Set("Accept", "application/json")
 	req.Header.Set("X-Gateway-Timestamp", fmt.Sprintf("%d", ts))
 	req.Header.Set("X-Gateway-Signature", fmt.Sprintf("sha256=%s", sig))
 	req.Header.Set("Authorization", fmt.Sprintf("Bearer %s", d.secret))

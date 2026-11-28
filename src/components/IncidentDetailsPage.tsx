@@ -657,7 +657,7 @@ export const IncidentDetailsPage: React.FC<IncidentDetailsPageProps> = ({
                     AI Incident Intelligence Panel
                   </h3>
                   <div style={{ fontSize: 11, color: '#00D4FF', fontWeight: 600 }}>
-                    Central Decision-Making Engine · Gemini 2.5 Flash Multimodal
+                    Central Decision-Making Engine · Autonomous Multimodal Vision Core
                   </div>
                 </div>
               </div>

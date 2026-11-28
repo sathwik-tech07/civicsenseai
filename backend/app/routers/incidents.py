@@ -235,7 +235,7 @@ def create_incident(
         id=f"AIA-{uuid.uuid4().hex[:8].upper()}",
         incident_id=inc_id,
         cv_confidence=incident_in.confidence or 92.5,
-        cv_model="Gemini 2.5 Flash Multimodal Vision",
+        cv_model="Autonomous Multimodal Vision Core",
         hospital_proximity_meters=340,
         hospital_name="Victoria Municipal Hospital",
         road_classification="Primary Arterial Corridor",
