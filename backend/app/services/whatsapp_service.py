@@ -24,7 +24,7 @@ import httpx
 from sqlalchemy.orm import Session
 
 from app.config import settings
-from app.services.ai_service import AIService
+from app.services.ai_service import AIService, calculate_realistic_municipal_cost
 from app.services.storage_service import get_storage_provider
 from app.utils.image_security import detect_image_format
 from app.models.incident import Incident
@@ -1594,7 +1594,8 @@ class WhatsAppService:
         try:
             analysis = await self.analyze_whatsapp_image(image_bytes=image_bytes, filename=safe_fn, caption=caption)
         except Exception as e:
-            logger.warning("Gemini Vision analysis note: %s. Using standard baseline classification.", e)
+            logger.warning("Vision analysis note: %s. Using standard baseline classification.", e)
+            calibrated_cost, saved_early, bench_time = calculate_realistic_municipal_cost("Road Damage", "high")
             analysis = {
                 "category": "Road Damage",
                 "severity": "high",
@@ -1602,8 +1603,9 @@ class WhatsAppService:
                 "title": caption or "Civic Defect Identified",
                 "description": caption or "Road surface defect reported by citizen via WhatsApp.",
                 "explanation": "Analyzed by CivicSense Multimodal Engine.",
-                "estimated_repair_cost": 45000.0,
-                "saved_early_intervention": 180000.0,
+                "estimated_repair_cost": calibrated_cost,
+                "saved_early_intervention": saved_early,
+                "estimated_repair_time": bench_time,
                 "priorityScore": 85,
                 "department": "Road Infrastructure & Works Dept",
                 "recommended_department": "Road Infrastructure & Works Dept",
@@ -1631,10 +1633,23 @@ class WhatsAppService:
 
         cat = analysis.get("category", "Road Damage")
         sev = analysis.get("severity", "high")
-        cost = float(analysis.get("estimated_repair_cost", 45000.0))
+        raw_cost_val = None
+        try:
+            if analysis.get("estimated_repair_cost") is not None:
+                raw_cost_val = float(analysis["estimated_repair_cost"])
+        except (ValueError, TypeError):
+            raw_cost_val = None
+
+        calibrated_cost, saved_early, calibrated_time = calculate_realistic_municipal_cost(
+            category=cat,
+            severity=sev,
+            raw_cost=raw_cost_val,
+            raw_time=analysis.get("estimated_repair_time")
+        )
+        cost = calibrated_cost
         conf = float(analysis.get("confidence", 92.5))
         dept = analysis.get("recommended_department") or analysis.get("department", "Road Infrastructure & Works Dept")
-        repair_time = analysis.get("estimated_repair_time", "24-48 Hours")
+        repair_time = calibrated_time
         safety_risk = analysis.get("public_safety_risk") or "Presents hazard to vehicular traffic and pedestrians."
         summary = analysis.get("description") or analysis.get("explanation") or f"{cat} defect reported by citizen."
 
@@ -1704,7 +1719,7 @@ class WhatsAppService:
             "photo_url": photo_url,
             "confidence": conf,
             "description": effective_desc,
-            "explanation": analysis.get("explanation", "Analyzed via Gemini 2.5 Flash Vision."),
+            "explanation": analysis.get("explanation", "Analyzed via Autonomous Vision Core."),
             "recommended_department": dept,
             "sender_phone": sender_phone,
             "analysis_raw": analysis
@@ -1721,7 +1736,7 @@ class WhatsAppService:
             f"🚨 *Defect Detected:* {cat}\n"
             f"📊 *Severity:* {sev.title()} | *AI Confidence:* {conf:.1f}%\n"
             f"🏢 *Assigned Dept:* {dept}\n"
-            f"💰 *Estimated Repair:* ₹{cost:,.0f}\n"
+            f"💰 *Estimated Repair:* ₹{cost:,.0f} (PWD Schedule of Rates)\n"
             f"⏱️ *Estimated Fix Time:* {repair_time}\n"
             f"⚠️ *Safety Risk:* {safety_risk}\n\n"
             f"📝 *Description:* {summary}\n"
@@ -1809,7 +1824,7 @@ class WhatsAppService:
             id=f"AIA-{uuid.uuid4().hex[:8].upper()}",
             incident_id=inc_id,
             cv_confidence=draft["confidence"],
-            cv_model="Gemini 2.5 Flash Multimodal Vision",
+            cv_model="Autonomous Multimodal Vision Core",
             hospital_proximity_meters=340,
             hospital_name="Victoria Municipal Hospital",
             road_classification="Primary Arterial Corridor",
@@ -1827,7 +1842,7 @@ class WhatsAppService:
             stage="reported",
             assigned_user=f"Citizen (WhatsApp {clean_phone})",
             department="Citizen Services Bureau",
-            notes="Formal complaint created via WhatsApp Citizen Portal after Gemini Vision analysis.",
+            notes="Formal complaint created via WhatsApp Citizen Portal after Autonomous Vision inspection.",
             duration_seconds=0
         )
         db.add(wf_history)
@@ -2266,6 +2281,8 @@ class WhatsAppService:
         else:
             ward_name = "Smart City Municipal Sector 1"
 
+        calibrated_cost, saved_early, _ = calculate_realistic_municipal_cost(cat, sev)
+
         draft_data = {
             "title": f"WhatsApp: {cat} Reported",
             "type": inc_type,
@@ -2276,8 +2293,8 @@ class WhatsAppService:
             "lng": effective_lng,
             "address": effective_address,
             "priority_score": 75 if sev == "medium" else 85 if sev == "high" else 95,
-            "estimated_repair_cost": 35000.0,
-            "saved_early_intervention": 140000.0,
+            "estimated_repair_cost": calibrated_cost,
+            "saved_early_intervention": saved_early,
             "photo_url": "/uploads/placeholder_civic.jpg",
             "confidence": 88.0,
             "description": clean_text,

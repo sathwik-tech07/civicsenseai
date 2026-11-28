@@ -52,7 +52,7 @@ const STEPS: Step[] = [
   { id: 'assets',      label: '6. Analyze Nearby Infrastructure', icon: <Search size={15} />,        detail: 'Proximity check: Victoria Hospital 340m, School Zone 520m…',         durationMs: 450 },
   { id: 'history',     label: '7. Check Historical Complaints',  icon: <Copy size={15} />,          detail: 'Cross-referencing database: 4 duplicate complaints in 14 days…',      durationMs: 400 },
   { id: 'priority',    label: '8. Calculate AI Priority Score',  icon: <Brain size={15} />,         detail: 'XAI Multi-factor scoring: 89 / 100 Priority Index…',                 durationMs: 500 },
-  { id: 'recommend',   label: '9. Generate Recommendation',      icon: <FileText size={15} />,      detail: 'Gemini Pro LLM: Deploy cold-patch & base stabilization…',            durationMs: 450 },
+  { id: 'recommend',   label: '9. Generate Recommendation',      icon: <FileText size={15} />,      detail: 'Civic Intelligence Core: Deploy cold-patch & base stabilization…',   durationMs: 450 },
   { id: 'cost_eta',    label: '10. Estimate Repair Cost & ETA',  icon: <ClipboardCheck size={15} />,detail: 'Calculating budget ₹85,000 | ETA: 3.5 Hours…',                        durationMs: 350 },
   { id: 'done',        label: 'Analysis Complete',               icon: <CheckCircle2 size={15} />,  detail: 'All models converged — premium AI result card ready',                 durationMs: 0 },
 ];

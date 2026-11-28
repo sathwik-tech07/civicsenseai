@@ -129,6 +129,20 @@ export const MobileReporter: React.FC<Props> = ({ onAddNewIncident, onIncidentCr
     const priorityScore = aiResult?.priorityScore || (severity === 'critical' ? 96 : severity === 'high' ? 85 : severity === 'medium' ? 74 : 52);
     const sevCap = severity.charAt(0).toUpperCase() + severity.slice(1);
 
+    const benchmarkCostMap: Record<string, Record<string, number>> = {
+      pothole: { low: 1800, medium: 3500, high: 6500, critical: 12000 },
+      road_damage: { low: 3500, medium: 8500, high: 18000, critical: 35000 },
+      water_leak: { low: 2500, medium: 5500, high: 12000, critical: 25000 },
+      garbage: { low: 800, medium: 1800, high: 3800, critical: 7500 },
+      streetlight: { low: 900, medium: 1800, high: 4200, critical: 8500 },
+      drainage: { low: 1500, medium: 3500, high: 7500, critical: 15000 },
+      traffic_signal: { low: 1500, medium: 3800, high: 8500, critical: 18000 },
+      fallen_tree: { low: 1200, medium: 3000, high: 6500, critical: 12000 },
+    };
+    const defaultCost = benchmarkCostMap[typeKey]?.[severity] || 3500;
+    const finalRepairCost = aiResult?.estimatedCost || defaultCost;
+    const finalSavedEarly = Math.round(finalRepairCost * 3.5);
+
     const newInc: Incident = {
       id: `INC-2026-${Math.floor(Math.random() * 9000) + 1000}`,
       title: `${sevCap} ${categoryName} Detected Near ${incidentLocation.street}`,
@@ -146,13 +160,13 @@ export const MobileReporter: React.FC<Props> = ({ onAddNewIncident, onIncidentCr
       }),
       reportedBy: 'Citizen Reporter',
       priorityScore,
-      estimatedRepairCost: aiResult?.estimatedCost || Math.round(500 + Math.random() * 14000),
-      savedEarlyIntervention: Math.round(2000 + Math.random() * 80000),
+      estimatedRepairCost: finalRepairCost,
+      savedEarlyIntervention: finalSavedEarly,
       photoUrl: finalPhotoUrl,
       voiceNoteText: description || undefined,
       xai: {
         cvConfidence: aiResult?.confidence || 98.0,
-        cvModel: 'Gemini 2.5 Flash Multimodal',
+        cvModel: 'Autonomous Multimodal Vision Core',
         hospitalProximityMeters: Math.round(100 + Math.random() * 3000),
         hospitalName: 'City General Government Hospital',
         roadClassification: 'Primary Arterial Corridor',

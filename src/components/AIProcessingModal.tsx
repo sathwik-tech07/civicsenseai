@@ -31,7 +31,7 @@ const STEPS: ProcessingStep[] = [
   { id: 'duplicates',   label: 'Checking Nearby Duplicates',     icon: <Copy size={18} />,           detail: 'Cross-referencing 14 duplicate complaints in 500m radius…',   durationMs: 1000 },
   { id: 'gps',          label: 'Finding GPS Location',           icon: <MapPin size={18} />,         detail: 'Reverse geocoding: 12.9732°N, 77.5962°E — Victoria Rd',      durationMs: 600 },
   { id: 'priority',     label: 'Calculating AI Priority Score',  icon: <Brain size={18} />,          detail: 'XAI Engine: Hospital proximity +22, Traffic +12, History +15', durationMs: 1200 },
-  { id: 'summary',      label: 'Generating AI Summary',          icon: <FileText size={18} />,       detail: 'LLM narrative generation with Gemini Pro context…',           durationMs: 1000 },
+  { id: 'summary',      label: 'Generating AI Summary',          icon: <FileText size={18} />,       detail: 'Autonomous LLM narrative generation with Civic Intelligence context…', durationMs: 1000 },
   { id: 'create',       label: 'Creating Incident',              icon: <PackagePlus size={18} />,    detail: 'Writing to CivicSense AI incident ledger…',                   durationMs: 600 },
   { id: 'done',         label: 'Completed',                      icon: <CheckCircle2 size={18} />,   detail: 'Incident created successfully. AI Priority Score: 96/100',    durationMs: 0 },
 ];

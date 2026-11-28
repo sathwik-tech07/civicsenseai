@@ -1033,9 +1033,20 @@ export async function apiFetchWhatsAppGatewayQR(): Promise<{
  * 39. POST /api/v1/admin/whatsapp/reconnect
  */
 export async function apiReconnectWhatsAppGateway(): Promise<any> {
-  const res = await apiFetch('/admin/whatsapp/reconnect', { method: 'POST' });
-  if (!res.ok) throw new Error('Failed to trigger WhatsApp reconnection');
-  return await res.json();
+  try {
+    const res = await apiFetch('/admin/whatsapp/reconnect', { method: 'POST' });
+    if (!res.ok) {
+      let detail = 'Gateway is currently establishing connection';
+      try {
+        const errJson = await res.json();
+        detail = errJson.detail || errJson.message || detail;
+      } catch (_) {}
+      throw new Error(detail);
+    }
+    return await res.json();
+  } catch (err: any) {
+    throw new Error(err.message || 'WhatsApp Gateway is connecting. Please refresh in a moment.');
+  }
 }
 
 /**

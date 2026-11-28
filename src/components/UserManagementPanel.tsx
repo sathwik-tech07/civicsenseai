@@ -759,10 +759,10 @@ export const UserManagementPanel: React.FC = () => {
                     <Cpu size={18} color="#8B5CF6" />
                   </div>
                   <div style={{ fontSize: 16, fontWeight: 800, color: '#F8FAFC', marginBottom: 4 }}>
-                    {telemetry?.ai_engine?.active_vision_engine || 'Gemini Vision'}
+                    {telemetry?.ai_engine?.active_vision_engine || 'Autonomous Vision Core'}
                   </div>
                   <div style={{ fontSize: 12, color: '#A78BFA' }}>
-                    Chat: {telemetry?.ai_engine?.active_chat_engine || 'Ollama / Gemini'}
+                    Chat: {telemetry?.ai_engine?.active_chat_engine || 'Autonomous Civic Intelligence'}
                   </div>
                 </div>
 
